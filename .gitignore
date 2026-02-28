@@ -1,32 +1,9 @@
-# Python
 __pycache__/
 *.pyc
 *.pyo
-.venv/
-venv/
-*.egg-info/
-dist/
-build/
-
-# Database & vector store (personal data, not committed)
-backend/chroma_db/
-backend/offerclaw.db
-
-# Frontend build
-frontend/.next/
-frontend/node_modules/
-frontend/out/
-
-# Env
+chroma_db/
+*.db
 .env
-.env.local
-*.env
-
-# Logs
+node_modules/
+.next/
 *.log
-
-# macOS
-.DS_Store
-
-# miniprogram
-miniprogram/node_modules/
