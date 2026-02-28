@@ -8,20 +8,19 @@ import os, json, re, sys, time, chromadb
 sys.path.insert(0, os.path.dirname(__file__))
 
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
-CHROMA_PATH = os.path.join(os.path.dirname(__file__), "chroma_db")
+CHROMA_PATH = os.path.join(os.path.dirname(__file__), "..", "chroma_db")
 COLLECTION_NAME = "interview_chunks"
 EMBED_MODEL = "openai/text-embedding-3-small"
 
-# -------- 数据来源：爬虫结果 > 种子数据 --------
-CRAWL_RESULT_PATH = os.path.join(os.path.dirname(__file__), "crawl_result.json")
+# -------- 数据来源（仅 CLI 运行时使用）--------
+CRAWL_RESULT_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "sample_data.json")
 if os.path.exists(CRAWL_RESULT_PATH):
     with open(CRAWL_RESULT_PATH, encoding="utf-8") as f:
         POSTS = json.load(f)
-    print(f"📂 数据来源: crawl_result.json（{len(POSTS)} 篇）")
+    print(f"📂 数据来源: sample_data.json（{len(POSTS)} 篇）")
 else:
-    from seed_data import SEED_POSTS
-    POSTS = SEED_POSTS
-    print(f"📂 数据来源: seed_data.py（{len(POSTS)} 篇，fallback）")
+    POSTS = []
+    print("📂 没有找到示例数据，POSTS 为空")
 
 # -------- OpenRouter embedding --------
 def get_embeddings(texts: list) -> list:
@@ -174,3 +173,58 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def index_posts(posts: list):
+    """供 main.py 调用的入口：对给定帖子列表建（增量）向量索引"""
+    import chromadb, time, sys
+    sys.path.insert(0, str(__file__).replace("/rag/indexer.py", ""))
+    from config import CHROMA_PATH, OPENROUTER_API_KEY
+    import os
+    os.environ.setdefault("OPENROUTER_API_KEY", OPENROUTER_API_KEY)
+
+    client = chromadb.PersistentClient(path=CHROMA_PATH)
+    ef = OpenRouterEF()
+    try:
+        collection = client.get_collection("interview_chunks", embedding_function=ef)
+    except Exception:
+        collection = client.create_collection(
+            "interview_chunks", embedding_function=ef,
+            metadata={"hnsw:space": "cosine"}
+        )
+
+    total = 0
+    for post in posts:
+        # 跳过已索引的帖子（检查第一个 chunk 是否存在）
+        test_id = f"{post['post_id']}_chunk_0"
+        existing = collection.get(ids=[test_id])
+        if existing["ids"]:
+            continue
+
+        chunks = extract_qa_chunks(post)
+        if not chunks:
+            continue
+        docs, ids, metas = [], [], []
+        for j, chunk in enumerate(chunks):
+            ids.append(f"{post['post_id']}_chunk_{j}")
+            docs.append(f"{chunk['question']}\n{chunk.get('context','')}")
+            metas.append({
+                "post_id": post["post_id"],
+                "source_url": post.get("source_url", ""),
+                "company": post.get("company", ""),
+                "domain_l1": post.get("domain_l1", "互联网"),
+                "domain_l2": post.get("domain_l2", post.get("domain", "")),
+                "job_level": post.get("job_level", "校招"),
+                "timestamp": post.get("timestamp", ""),
+                "likes": post.get("likes", 0),
+                "question": chunk["question"],
+                "context": chunk.get("context", ""),
+                "topic_tags": ",".join(chunk.get("topic_tags", [])),
+                "difficulty": chunk.get("difficulty", 3),
+            })
+        collection.add(documents=docs, ids=ids, metadatas=metas)
+        total += len(chunks)
+        time.sleep(0.5)
+
+    print(f"✅ 增量索引完成，新增 {total} 个题目块")
+    return total

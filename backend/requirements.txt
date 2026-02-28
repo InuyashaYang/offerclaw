@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+chromadb
+aiosqlite
+httpx
+pydantic
+python-dotenv
+beautifulsoup4

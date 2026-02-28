@@ -1,6 +1,32 @@
+# Python
 __pycache__/
 *.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Database & vector store (personal data, not committed)
+backend/chroma_db/
+backend/offerclaw.db
+
+# Frontend build
+frontend/.next/
+frontend/node_modules/
+frontend/out/
+
+# Env
 .env
-chroma_db/
-node_modules/
+.env.local
+*.env
+
+# Logs
 *.log
+
+# macOS
+.DS_Store
+
+# miniprogram
+miniprogram/node_modules/

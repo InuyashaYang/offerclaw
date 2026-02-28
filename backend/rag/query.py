@@ -32,7 +32,7 @@ class OpenRouterEF(chromadb.EmbeddingFunction):
             return [item["embedding"] for item in result["data"]]
 
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
-CHROMA_PATH = os.path.join(os.path.dirname(__file__), "chroma_db")
+CHROMA_PATH = os.path.join(os.path.dirname(__file__), "..", "chroma_db")
 COLLECTION_NAME = "interview_chunks"
 
 # ----------- 时间衰减重排 -----------
@@ -170,17 +170,11 @@ def query(company: str, domain_l2: str, user_question: str):
     
     n_found = len(results["documents"][0])
     print(f"   公司精确匹配: {n_found} 条")
-    
-    # 如果结果太少，放宽到全库搜索
-    if n_found < 3:
-        print(f"   ⚠️  结果不足，扩展到全库搜索...")
-        results = collection.query(
-            query_texts=[query_text],
-            n_results=min(15, total),
-            include=["documents", "metadatas", "distances"]
-        )
-        n_found = len(results["documents"][0])
-        print(f"   全库匹配: {n_found} 条")
+
+    # 数据不足时直接抛出异常，让上层决定是否爬取
+    # 不再 fallback 到全库（避免用 A 公司数据回答 B 公司问题）
+    if n_found == 0:
+        raise ValueError(f"NO_DATA:{company}:{domain_l2}")
 
     # 阶段二：时间衰减重排
     print(f"\n⚡ 阶段2: 时间衰减重排...")

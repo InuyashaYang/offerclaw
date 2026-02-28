@@ -1,0 +1,21 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --primary: #1677FF;
+}
+
+body {
+  background: #F6F8FA;
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;
+}
+
+@keyframes pulse-bg {
+  0%, 100% { background-color: #e5e7eb; }
+  50% { background-color: #d1d5db; }
+}
+.skeleton {
+  animation: pulse-bg 1.5s ease-in-out infinite;
+  border-radius: 0.5rem;
+}
