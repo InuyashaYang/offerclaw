@@ -1,29 +1,65 @@
 #!/bin/bash
-# OfferClaw 启动脚本
-# 用 screen 保持服务永久运行，exec 退出也不会死
+set -euo pipefail
 
-BACKEND_DIR="/home/inuyasha/.openclaw/workspace/offerclaw/backend"
-FRONTEND_DIR="/home/inuyasha/.openclaw/workspace/offerclaw/frontend"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BACKEND_DIR="$SCRIPT_DIR/backend"
+FRONTEND_DIR="$SCRIPT_DIR/frontend"
+BACKEND_PID=""
+CLEANED_UP=0
 
-# 停止旧 screen 会话
-screen -S offerclaw-api -X quit 2>/dev/null
-screen -S offerclaw-web -X quit 2>/dev/null
-sleep 1
+require_cmd() {
+  local cmd="$1"
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "❌ 缺少命令: $cmd"
+    exit 1
+  fi
+}
 
-# 后端
-screen -dmS offerclaw-api bash -c "
-  export OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
-  cd $BACKEND_DIR
-  python3 -m uvicorn main:app --host 0.0.0.0 --port 8000 2>&1 | tee /tmp/offerclaw-api.log
-"
+check_python() {
+  require_cmd python3
+  if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+    echo "❌ 需要 Python >= 3.10"
+    exit 1
+  fi
+}
 
-# 前端
-screen -dmS offerclaw-web bash -c "
-  cd $FRONTEND_DIR
-  npm run dev 2>&1 | tee /tmp/offerclaw-web.log
-"
+check_node() {
+  require_cmd node
+  local major
+  major="$(node -p 'process.versions.node.split(".")[0]')"
+  if [ "$major" -lt 18 ]; then
+    echo "❌ 需要 Node >= 18"
+    exit 1
+  fi
+}
 
-echo "🚀 后端和前端已在 screen 后台启动"
-echo "   后端日志: tail -f /tmp/offerclaw-api.log"
-echo "   前端日志: tail -f /tmp/offerclaw-web.log"
-echo "   查看会话: screen -ls"
+cleanup() {
+  if [ "$CLEANED_UP" -eq 1 ]; then
+    return
+  fi
+  CLEANED_UP=1
+  if [ -n "${BACKEND_PID:-}" ] && kill -0 "$BACKEND_PID" 2>/dev/null; then
+    kill "$BACKEND_PID" 2>/dev/null || true
+    wait "$BACKEND_PID" 2>/dev/null || true
+  fi
+}
+
+trap cleanup INT TERM EXIT
+
+check_python
+check_node
+
+if [ -z "${OPENROUTER_API_KEY:-}" ]; then
+  echo "⚠️ OPENROUTER_API_KEY 未设置，涉及 LLM 的功能可能不可用"
+fi
+
+(
+  cd "$BACKEND_DIR"
+  python3 -m uvicorn main:app --host 0.0.0.0 --port 8000
+) &
+BACKEND_PID=$!
+
+echo "🚀 面经爪已启动: http://localhost:3000"
+
+cd "$FRONTEND_DIR"
+npm run dev

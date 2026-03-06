@@ -1,15 +1,17 @@
 """OfferClaw FastAPI 主入口"""
 import sys, uuid, asyncio
+import time
 from pathlib import Path
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+import aiosqlite
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from config import CORS_ORIGINS
+from config import CORS_ORIGINS, DB_PATH, MAX_CRAWL_URLS
 from db.database import (
     init_db, upsert_post, get_posts, get_post_by_id,
     get_companies, save_task, update_task, get_task,
@@ -31,6 +33,18 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def log_requests(request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = (time.perf_counter() - start) * 1000
+    print(
+        f"[request] method={request.method} path={request.url.path} "
+        f"status={response.status_code} duration_ms={duration_ms:.2f}"
+    )
+    return response
 
 
 # ─── 模型 ─────────────────────────────────────────────────
@@ -66,6 +80,35 @@ def _combined_domain(job_title: str, direction: str) -> str:
 @app.get("/health")
 async def health():
     return {"status": "ok", "version": "0.1.0"}
+
+
+@app.get("/stats")
+async def stats():
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM posts") as cur:
+            total_posts = (await cur.fetchone())[0]
+
+        async with db.execute(
+            "SELECT COUNT(DISTINCT company) FROM posts WHERE company IS NOT NULL AND company != ''"
+        ) as cur:
+            total_companies = (await cur.fetchone())[0]
+
+        async with db.execute(
+            "SELECT COUNT(DISTINCT domain) FROM posts WHERE domain IS NOT NULL AND domain != ''"
+        ) as cur:
+            total_domains = (await cur.fetchone())[0]
+
+        async with db.execute(
+            "SELECT MAX(finished_at) FROM crawl_tasks WHERE status = 'done'"
+        ) as cur:
+            last_crawl_time = (await cur.fetchone())[0]
+
+    return {
+        "total_posts": total_posts,
+        "total_companies": total_companies,
+        "total_domains": total_domains,
+        "last_crawl_time": last_crawl_time,
+    }
 
 
 @app.get("/companies")
@@ -192,7 +235,7 @@ async def crawl_with_urls(req: CrawlUrlsRequest):
 
     def _fetch_all():
         posts = []
-        for url in req.urls[:30]:   # 最多处理30条
+        for url in req.urls[:MAX_CRAWL_URLS]:
             post = fetch_post(url)
             if post:
                 post.update({
