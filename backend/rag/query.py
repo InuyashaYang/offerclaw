@@ -35,50 +35,90 @@ OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 CHROMA_PATH = os.path.join(os.path.dirname(__file__), "..", "chroma_db")
 COLLECTION_NAME = "interview_chunks"
 
-# ----------- 时间衰减重排 -----------
-def freshness_score(timestamp_str: str, decay_rate: float = 0.003) -> float:
-    """
-    时间衰减系数 = e^(-decay_rate * days_old)
-    今天: 1.0 | 30天前: ~0.91 | 365天前: ~0.33 | 2年前: ~0.11
-    """
-    try:
-        ts = datetime.datetime.strptime(timestamp_str, "%Y-%m-%d")
-        days = (datetime.datetime.now() - ts).days
-        return math.exp(-decay_rate * days)
-    except:
-        return 0.5
+def calc_recency_score_from_ts(timestamp_str: str) -> float:
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
+        try:
+            ts = datetime.datetime.strptime((timestamp_str or "").strip(), fmt).date()
+            days_ago = max(0, (datetime.datetime.now().date() - ts).days)
+            return 1.0 / (1.0 + (days_ago / 365.0))
+        except Exception:
+            continue
+    return 0.5
 
-def rerank(results: dict, top_k: int = 5) -> list:
-    """语义分数 * 时间衰减 * 质量(likes)加权 → 重排"""
+
+def cosine_similarity(vec_a: list, vec_b: list) -> float:
+    if not vec_a or not vec_b:
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def rerank(results: dict) -> list:
+    """综合分数 = relevance_score * recency_score"""
     docs = results["documents"][0]
     metas = results["metadatas"][0]
     distances = results["distances"][0]  # cosine distance, 越小越好
+    embeddings = results["embeddings"][0]
 
     scored = []
-    for doc, meta, dist in zip(docs, metas, distances):
-        semantic_score = 1 - dist  # 转为相似度
-        time_weight = freshness_score(meta.get("timestamp", "2023-01-01"))
-        likes_weight = min(1.0, meta.get("likes", 0) / 500)  # likes 归一化
-        
-        final_score = semantic_score * 0.6 + time_weight * 0.3 + likes_weight * 0.1
-        
+    for doc, meta, dist, emb in zip(docs, metas, distances, embeddings):
+        relevance_score = max(0.0, 1 - dist)
+        recency_score = float(meta.get("recency_score") or 0.0)
+        if recency_score <= 0:
+            recency_score = calc_recency_score_from_ts(meta.get("timestamp", ""))
+        final_score = relevance_score * recency_score
+
         scored.append({
-            "question": meta["question"],
-            "context": meta.get("context", ""),
-            "source_url": meta["source_url"],
-            "company": meta["company"],
-            "domain_l2": meta["domain_l2"],
-            "timestamp": meta["timestamp"],
+            "chunk_text": doc,
+            "source_url": meta.get("source_url", ""),
+            "company": meta.get("company", ""),
+            "domain_l2": meta.get("domain_l2", ""),
+            "timestamp": meta.get("timestamp", ""),
             "likes": meta.get("likes", 0),
-            "topic_tags": meta.get("topic_tags", ""),
-            "difficulty": meta.get("difficulty", 3),
-            "semantic_score": round(semantic_score, 3),
-            "time_weight": round(time_weight, 3),
-            "final_score": round(final_score, 3)
+            "chunk_index": meta.get("chunk_index", 0),
+            "relevance_score": round(relevance_score, 4),
+            "recency_score": round(recency_score, 4),
+            "final_score": round(final_score, 4),
+            "_embedding": emb,
         })
-    
-    scored.sort(key=lambda x: x["final_score"], reverse=True)
-    return scored[:top_k]
+    return sorted(scored, key=lambda x: x["final_score"], reverse=True)
+
+
+def mmr_dedup(candidates: list, top_k: int = 5, lambda_mult: float = 0.8, sim_threshold: float = 0.95) -> list:
+    if not candidates:
+        return []
+
+    selected = []
+    remaining = candidates[:]
+
+    # 首个先取综合分最高
+    selected.append(remaining.pop(0))
+
+    while remaining and len(selected) < top_k:
+        best_idx = -1
+        best_mmr = -1e9
+        best_sim = 0.0
+        for idx, cand in enumerate(remaining):
+            max_sim = max(cosine_similarity(cand["_embedding"], s["_embedding"]) for s in selected)
+            mmr_score = lambda_mult * cand["final_score"] - (1 - lambda_mult) * max_sim
+            if mmr_score > best_mmr:
+                best_mmr = mmr_score
+                best_idx = idx
+                best_sim = max_sim
+
+        pick = remaining.pop(best_idx)
+        # 相似度过高则视为重复，丢弃
+        if best_sim > sim_threshold:
+            continue
+        selected.append(pick)
+
+    for s in selected:
+        s.pop("_embedding", None)
+    return selected
 
 # ----------- RAG 生成 -----------
 SYSTEM_PROMPT = """你是{company}·{domain_l2}领域拥有10年招聘经验的资深面试官，深度参与过该公司的面试流程设计。
@@ -87,26 +127,20 @@ SYSTEM_PROMPT = """你是{company}·{domain_l2}领域拥有10年招聘经验的�
 {retrieved_context}
 
 【回答要求】
-1. 针对用户问题，给出结构化的备考建议
-2. 优先引用上述真实题目，并标注"来源:牛客 {timestamp} · {likes}赞"
-3. 指出该公司在该岗位的特殊考察偏好和出题规律
-4. 输出格式：
-   - 高频考点 Top3（带出现频率判断）
-   - 近期真题（含来源和时间）
-   - 核心备考建议（3条具体可操作的建议）
-5. 如果检索到的题目较少，明确说明"该岗位数据有限，以下为参考"
-6. 禁止编造未在上述资料中出现的题目"""
+1. 仅基于提供的检索内容总结，不得编造题目
+2. 使用 Markdown 输出，且必须包含且仅包含以下三个二级标题：
+## 高频真题
+## 准备建议
+## 注意事项
+3. 在“高频真题”中列出题目要点，并标注来源时间和点赞（如：来源: 牛客 2025-10-01 · 23赞）
+4. 如果检索内容较少，明确写出“该岗位数据有限，以下为参考”"""
 
 def format_retrieved(chunks: list) -> str:
     lines = []
     for i, c in enumerate(chunks, 1):
-        difficulty_map = {1:"基础", 2:"中等", 3:"进阶", 4:"难", 5:"系统设计"}
-        diff = difficulty_map.get(c["difficulty"], "中等")
         lines.append(
-            f"[题目{i}] 难度:{diff} | 来源:牛客 {c['timestamp']} · {c['likes']}赞\n"
-            f"Q: {c['question']}\n"
-            f"{'补充: ' + c['context'] if c['context'] else ''}\n"
-            f"标签: {c['topic_tags']}\n"
+            f"[片段{i}] 来源:牛客 {c['timestamp']} · {c['likes']}赞 | 综合分:{c['final_score']}\n"
+            f"内容: {c['chunk_text']}\n"
             f"原链接: {c['source_url']}\n"
         )
     return "\n".join(lines)
@@ -154,36 +188,42 @@ def query(company: str, domain_l2: str, user_question: str):
     total = collection.count()
     print(f"\n📊 数据库: {total} 条题目")
 
-    # 阶段一：语义检索（带公司/岗位过滤）
+    # 阶段一：语义检索（公司 + 岗位双过滤）
     print(f"\n⚡ 阶段1: 向量检索...")
     query_text = f"{company} {domain_l2} {user_question}"
-    
-    # 先尝试带公司过滤
-    where_filter = {"company": company} if company else None
-    
+
+    where_clauses = []
+    if company:
+        where_clauses.append({"company": company})
+    if domain_l2:
+        where_clauses.append({"domain_l2": domain_l2})
+    where_filter = {"$and": where_clauses} if len(where_clauses) == 2 else (where_clauses[0] if where_clauses else None)
+
     results = collection.query(
         query_texts=[query_text],
-        n_results=min(15, total),
+        n_results=min(30, total),
         where=where_filter,
-        include=["documents", "metadatas", "distances"]
+        include=["documents", "metadatas", "distances", "embeddings"]
     )
-    
+
     n_found = len(results["documents"][0])
-    print(f"   公司精确匹配: {n_found} 条")
+    print(f"   公司+岗位精确匹配: {n_found} 条")
 
-    # 数据不足时直接抛出异常，让上层决定是否爬取
-    # 不再 fallback 到全库（避免用 A 公司数据回答 B 公司问题）
     if n_found == 0:
-        raise ValueError(f"NO_DATA:{company}:{domain_l2}")
+        raise ValueError(f"NO_DATA: {company}/{domain_l2}")
 
-    # 阶段二：时间衰减重排
-    print(f"\n⚡ 阶段2: 时间衰减重排...")
-    top_chunks = rerank(results, top_k=5)
+    # 阶段二：综合重排 + MMR 去重
+    print(f"\n⚡ 阶段2: 综合重排 + MMR 去重...")
+    ranked = rerank(results)
+    top_chunks = mmr_dedup(ranked, top_k=5, lambda_mult=0.8, sim_threshold=0.95)
+    if not top_chunks:
+        raise ValueError(f"NO_DATA: {company}/{domain_l2}")
     
-    print(f"   Top {len(top_chunks)} 题目（重排后）:")
+    print(f"   Top {len(top_chunks)} 片段（去重后）:")
     for i, c in enumerate(top_chunks, 1):
-        print(f"   {i}. [{c['timestamp']}] {c['question'][:60]}...")
-        print(f"      语义:{c['semantic_score']} · 时效:{c['time_weight']} · 综合:{c['final_score']}")
+        preview = c["chunk_text"][:60].replace("\n", " ")
+        print(f"   {i}. [{c['timestamp']}] {preview}...")
+        print(f"      相关:{c['relevance_score']} · 时效:{c['recency_score']} · 综合:{c['final_score']}")
 
     # 阶段三：LLM 生成
     print(f"\n⚡ 阶段3: LLM 生成分析...")

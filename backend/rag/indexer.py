@@ -1,10 +1,15 @@
 """
 OfferClaw Prototype - Step 1: Index
-将面经数据处理成 Q&A chunks，索引进 ChromaDB
-数据来源优先级：crawl_result.json > seed_data.py
+将面经数据按段落/轮次切块后索引进 ChromaDB（增量）
 """
 
-import os, json, re, sys, time, chromadb
+import os
+import json
+import re
+import sys
+import time
+import datetime
+import chromadb
 sys.path.insert(0, os.path.dirname(__file__))
 
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
@@ -43,61 +48,67 @@ class OpenRouterEF(chromadb.EmbeddingFunction):
     def __call__(self, input):
         return get_embeddings(input)
 
-# -------- OpenRouter LLM 调用 --------
-def call_llm(prompt: str, model="qwen/qwen-turbo") -> str:
-    import urllib.request
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://offerclaw.ai",
-    }
-    body = json.dumps({
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.1,
-        "max_tokens": 2000
-    }).encode()
-    req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
-        data=body, headers=headers, method="POST"
+def parse_days_ago(timestamp_str: str) -> int:
+    if not timestamp_str:
+        return 365
+    today = datetime.datetime.now().date()
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
+        try:
+            d = datetime.datetime.strptime(timestamp_str.strip(), fmt).date()
+            return max(0, (today - d).days)
+        except Exception:
+            continue
+    return 365
+
+
+def calc_recency_score(timestamp_str: str) -> float:
+    days_ago = parse_days_ago(timestamp_str)
+    return 1.0 / (1.0 + (days_ago / 365.0))
+
+
+def split_with_overlap(text: str, max_len: int = 500, overlap: int = 50) -> list:
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return []
+
+    # 先按“轮次”或常见面试阶段切，再按段落切
+    round_split = re.split(
+        r"\n(?=(?:第?\d+轮|第?[一二三四五六七八九十]+轮|round\s*\d+|一面|二面|三面|四面|hr面|终面))",
+        text,
+        flags=re.IGNORECASE,
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        result = json.loads(resp.read())
-        return result["choices"][0]["message"]["content"]
 
-# -------- Q&A 切块 --------
-QA_PROMPT_TMPL = '''你是一个面试数据处理专家。请从以下面经内容中提取所有面试问题，输出JSON数组。
+    blocks = []
+    for seg in round_split:
+        seg = seg.strip()
+        if not seg:
+            continue
+        paras = [p.strip() for p in re.split(r"\n\s*\n+", seg) if p.strip()]
+        blocks.extend(paras if paras else [seg])
 
-每个元素格式：
-[{{"question":"面试问题原文","context":"补充信息","topic_tags":["标签"],"difficulty":3}}]
-
-规则：
-- 每个明确的面试问题都要提取（手撕算法题也要提取）
-- 忽略自我介绍、反问环节
-- topic_tags从以下选择: [Java基础,JVM,并发/多线程,MySQL,Redis,消息队列,系统设计,算法/数据结构,网络协议,Spring框架,分布式,操作系统,产品设计,数据分析,SQL,机器学习]
-- difficulty: 1=基础 2=中等 3=进阶 4=难 5=系统设计
-- 直接输出JSON数组，不要解释
-
-面经内容:
-{content}'''
-
-def extract_qa_chunks(post: dict) -> list:
-    prompt = QA_PROMPT_TMPL.replace("{content}", post["content"].strip())
-    try:
-        raw = call_llm(prompt)
-        match = re.search(r'\[.*\]', raw, re.DOTALL)
-        if match:
-            return json.loads(match.group())
-    except Exception as e:
-        print(f"  ⚠️  LLM 提取失败: {e}，使用规则 fallback")
-    # Fallback：按问号行切块
     chunks = []
-    for line in post["content"].split("\n"):
-        line = line.strip().lstrip("- ")
-        if "？" in line and len(line) > 10:
-            chunks.append({"question": line, "context": "",
-                           "topic_tags": ["其他"], "difficulty": 3})
+    step = max(1, max_len - overlap)
+    for block in blocks:
+        normalized = re.sub(r"[ \t]+", " ", block).strip()
+        if not normalized:
+            continue
+        if len(normalized) <= max_len:
+            chunks.append(normalized)
+            continue
+        start = 0
+        while start < len(normalized):
+            end = min(start + max_len, len(normalized))
+            piece = normalized[start:end].strip()
+            if piece:
+                chunks.append(piece)
+            if end >= len(normalized):
+                break
+            start += step
     return chunks
+
+
+def extract_chunks(post: dict) -> list:
+    return split_with_overlap(post.get("content", ""), max_len=500, overlap=50)
 
 # -------- 主流程 --------
 def main():
@@ -117,49 +128,49 @@ def main():
     # 初始化 ChromaDB
     print(f"\n📦 初始化 ChromaDB → {CHROMA_PATH}")
     client = chromadb.PersistentClient(path=CHROMA_PATH)
-    try:
-        client.delete_collection(COLLECTION_NAME)
-        print("  旧集合已清除")
-    except:
-        pass
-
     ef = OpenRouterEF()
-    collection = client.create_collection(
-        name=COLLECTION_NAME,
-        embedding_function=ef,
-        metadata={"hnsw:space": "cosine"}
-    )
-    print(f"  集合 '{COLLECTION_NAME}' 创建成功")
+    try:
+        collection = client.get_collection(name=COLLECTION_NAME, embedding_function=ef)
+        print(f"  集合 '{COLLECTION_NAME}' 已存在，执行增量索引")
+    except Exception:
+        collection = client.create_collection(
+            name=COLLECTION_NAME,
+            embedding_function=ef,
+            metadata={"hnsw:space": "cosine"}
+        )
+        print(f"  集合 '{COLLECTION_NAME}' 创建成功")
 
     total_chunks = 0
     for i, post in enumerate(POSTS):
         print(f"\n[{i+1}/{len(POSTS)}] 处理: {post['title']}")
         print(f"  公司: {post['company']} | 岗位: {post['domain_l2']} | 时间: {post['timestamp']}")
-        print("  🤖 LLM 提取 Q&A 对...")
-        chunks = extract_qa_chunks(post)
-        print(f"  ✅ 提取到 {len(chunks)} 个题目")
+        test_id = f"{post.get('post_id', '')}_chunk_0"
+        existing = collection.get(ids=[test_id], include=[])
+        if existing.get("ids"):
+            print("  ⏭️  已存在该 post_id，跳过")
+            continue
+
+        chunks = extract_chunks(post)
+        print(f"  ✅ 切分得到 {len(chunks)} 个 chunk")
         if not chunks:
             continue
 
         docs, ids, metas = [], [], []
-        for j, chunk in enumerate(chunks):
+        recency_score = calc_recency_score(post.get("timestamp", ""))
+        for j, chunk_text in enumerate(chunks):
             chunk_id = f"{post['post_id']}_chunk_{j}"
-            vec_text = f"{chunk['question']}\n{chunk.get('context', '')}"
-            docs.append(vec_text)
+            docs.append(chunk_text)
             ids.append(chunk_id)
             metas.append({
-                "post_id": post["post_id"],
-                "source_url": post["source_url"],
-                "company": post["company"],
-                "domain_l1": post["domain_l1"],
-                "domain_l2": post["domain_l2"],
-                "job_level": post["job_level"],
-                "timestamp": post["timestamp"],
-                "likes": post["likes"],
-                "question": chunk["question"],
-                "context": chunk.get("context", ""),
-                "topic_tags": ",".join(chunk.get("topic_tags", [])),
-                "difficulty": chunk.get("difficulty", 3)
+                "post_id": post.get("post_id", ""),
+                "company": post.get("company", ""),
+                "domain_l2": post.get("domain_l2", post.get("domain", "")),
+                "platform": post.get("platform", "牛客"),
+                "source_url": post.get("source_url", ""),
+                "timestamp": post.get("timestamp", ""),
+                "likes": int(post.get("likes", 0) or 0),
+                "chunk_index": j,
+                "recency_score": float(recency_score),
             })
 
         collection.add(documents=docs, ids=ids, metadatas=metas)
@@ -176,7 +187,7 @@ if __name__ == "__main__":
 
 
 def index_posts(posts: list):
-    """供 main.py 调用的入口：对给定帖子列表建（增量）向量索引"""
+    """供 main.py 调用的入口：对给定帖子列表建增量向量索引"""
     import chromadb, time, sys
     sys.path.insert(0, str(__file__).replace("/rag/indexer.py", ""))
     from config import CHROMA_PATH, OPENROUTER_API_KEY
@@ -201,26 +212,24 @@ def index_posts(posts: list):
         if existing["ids"]:
             continue
 
-        chunks = extract_qa_chunks(post)
+        chunks = extract_chunks(post)
         if not chunks:
             continue
         docs, ids, metas = [], [], []
-        for j, chunk in enumerate(chunks):
+        recency_score = calc_recency_score(post.get("timestamp", ""))
+        for j, chunk_text in enumerate(chunks):
             ids.append(f"{post['post_id']}_chunk_{j}")
-            docs.append(f"{chunk['question']}\n{chunk.get('context','')}")
+            docs.append(chunk_text)
             metas.append({
-                "post_id": post["post_id"],
-                "source_url": post.get("source_url", ""),
+                "post_id": post.get("post_id", ""),
                 "company": post.get("company", ""),
-                "domain_l1": post.get("domain_l1", "互联网"),
                 "domain_l2": post.get("domain_l2", post.get("domain", "")),
-                "job_level": post.get("job_level", "校招"),
+                "platform": post.get("platform", "牛客"),
+                "source_url": post.get("source_url", ""),
                 "timestamp": post.get("timestamp", ""),
-                "likes": post.get("likes", 0),
-                "question": chunk["question"],
-                "context": chunk.get("context", ""),
-                "topic_tags": ",".join(chunk.get("topic_tags", [])),
-                "difficulty": chunk.get("difficulty", 3),
+                "likes": int(post.get("likes", 0) or 0),
+                "chunk_index": j,
+                "recency_score": float(recency_score),
             })
         collection.add(documents=docs, ids=ids, metadatas=metas)
         total += len(chunks)
