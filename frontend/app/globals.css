@@ -3,7 +3,8 @@
 @tailwind utilities;
 
 :root {
-  --primary: #1677FF;
+  --primary: #2563eb;
+  --primary-hover: #1d4ed8;
 }
 
 body {

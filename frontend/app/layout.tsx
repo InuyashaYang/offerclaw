@@ -3,8 +3,8 @@ import Link from 'next/link'
 import './globals.css'
 
 export const metadata: Metadata = {
-  title: '面经爪 OfferClaw',
-  description: '基于真实面经的 AI 备考助手，覆盖牛客网 + 小红书',
+  title: '面经爪 🐾 · 大厂面试真题库',
+  description: '面经爪汇聚大厂真实面试真题与高频追问，支持按公司与岗位检索，快速定位备考重点。',
 }
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

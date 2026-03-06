@@ -1,5 +1,6 @@
 'use client'
 import { useState, useEffect, useRef } from 'react'
+import ReactMarkdown from 'react-markdown'
 
 /* ── 类型 ─────────────────────────────────────────── */
 interface Source {
@@ -117,6 +118,7 @@ export default function HomePage() {
   const [phase,  setPhase]  = useState<'idle'|'searching'|'crawling'|'done'|'error'>('idle')
   const [result, setResult] = useState<SearchResult | null>(null)
   const [error,  setError]  = useState('')
+  const [shareStatus, setShareStatus] = useState<'idle' | 'copied' | 'failed'>('idle')
 
   // 当前组合的岗位标签
   const combinedDomain = [direction.trim(), jobTitle.trim()].filter(Boolean).join('')
@@ -162,6 +164,18 @@ export default function HomePage() {
     } catch (e: any) {
       setError(e.message)
       setPhase('error')
+    }
+  }
+
+  async function shareSummary() {
+    if (!result?.answer) return
+    try {
+      await navigator.clipboard.writeText(result.answer)
+      setShareStatus('copied')
+      setTimeout(() => setShareStatus('idle'), 1500)
+    } catch {
+      setShareStatus('failed')
+      setTimeout(() => setShareStatus('idle'), 1500)
     }
   }
 
@@ -262,6 +276,31 @@ export default function HomePage() {
         <CrawlProgress company={company.trim()} domain={combinedDomain} onDone={doSearch} onFail={(msg) => { setError(msg); setPhase("error") }} />
       )}
 
+      {/* 搜索中骨架屏 */}
+      {phase === 'searching' && (
+        <div className="mt-6 space-y-4">
+          <div className="bg-white rounded-xl border-l-4 border-primary shadow-sm p-5">
+            <div className="flex items-center justify-between mb-4">
+              <div className="h-4 w-32 skeleton" />
+              <div className="h-3 w-28 skeleton" />
+            </div>
+            <div className="space-y-2">
+              <div className="h-3 w-full skeleton" />
+              <div className="h-3 w-11/12 skeleton" />
+              <div className="h-3 w-9/12 skeleton" />
+              <div className="h-3 w-10/12 skeleton" />
+            </div>
+          </div>
+          <div className="bg-white rounded-xl border border-gray-100 p-4">
+            <div className="h-4 w-40 skeleton mb-3" />
+            <div className="space-y-2">
+              <div className="h-14 w-full skeleton" />
+              <div className="h-14 w-full skeleton" />
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 错误 */}
       {phase === 'error' && (
         <div className="mt-5 bg-red-50 border border-red-100 rounded-xl p-4 text-sm text-red-600 flex items-center justify-between">
@@ -286,11 +325,21 @@ export default function HomePage() {
           <div className="bg-white rounded-xl border-l-4 border-primary shadow-sm p-5">
             <div className="flex items-center justify-between mb-3">
               <h2 className="font-semibold text-gray-800">🤖 真题解析</h2>
-              <span className="text-xs text-gray-400">来源于 {result.total_chunks} 条真实面经</span>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-gray-400">来源于 {result.total_chunks} 条真实面经</span>
+                <button
+                  onClick={shareSummary}
+                  className="text-xs px-2.5 py-1 rounded-full border border-gray-200 text-gray-500 hover:text-primary hover:border-primary transition-colors"
+                >
+                  分享
+                </button>
+              </div>
             </div>
-            <div className="text-sm text-gray-700 leading-relaxed whitespace-pre-wrap">
-              {result.answer}
+            <div className="text-sm text-gray-700 leading-relaxed break-words space-y-2">
+              <ReactMarkdown>{result.answer}</ReactMarkdown>
             </div>
+            {shareStatus === 'copied' && <p className="text-xs text-green-600 mt-3">已复制摘要到剪贴板</p>}
+            {shareStatus === 'failed' && <p className="text-xs text-red-500 mt-3">复制失败，请手动复制</p>}
           </div>
 
           {/* 引用来源 */}
@@ -301,21 +350,32 @@ export default function HomePage() {
               </h3>
               <div className="space-y-2">
                 {result.sources.map(src => (
-                  <a key={src.post_id} href={src.source_url}
-                    target="_blank" rel="noopener noreferrer"
-                    className="block bg-white rounded-xl border border-gray-100 p-4 hover:shadow-md transition-all">
-                    <div className="flex items-start justify-between gap-2">
+                  <div
+                    key={src.post_id}
+                    className="relative bg-white rounded-xl border border-gray-100 p-4 hover:shadow-md transition-all"
+                  >
+                    <span className="absolute top-3 right-3 text-xs px-2 py-0.5 rounded-full bg-pink-50 text-pink-600">
+                      ❤️ {src.likes}
+                    </span>
+                    <div className="flex items-start justify-between gap-2 pr-14">
                       <p className="text-sm font-medium text-gray-800 line-clamp-2 flex-1">{src.title}</p>
                       <PlatformBadge platform={src.platform} />
                     </div>
                     <div className="flex gap-3 mt-1.5 text-xs text-gray-400">
                       <span>{src.timestamp}</span>
-                      <span>❤️ {src.likes}</span>
                     </div>
                     {src.relevant_questions.slice(0, 2).map((q, i) => (
                       <p key={i} className="text-xs text-gray-500 mt-1 truncate">· {q}</p>
                     ))}
-                  </a>
+                    <a
+                      href={src.source_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex mt-3 text-xs text-primary hover:text-primary-hover underline underline-offset-2"
+                    >
+                      查看原文
+                    </a>
+                  </div>
                 ))}
               </div>
             </div>
